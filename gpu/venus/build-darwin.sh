@@ -4,7 +4,7 @@
 # DRM bridge (gpu/xnu-drm: libxnudrm in the driver, kexts/XnuDrm in the hosted kernel, xnudrmd on Linux). Patches as for
 # the Linux guest (patches/), plus libxnudrm copied into the tree. Also builds test/compute.c against it.
 # Output: $OUT/lib/libvulkan_virtio.dylib (universal arm64 + arm64e: the Metal plugin loads it into system processes and
-# into ordinary arm64 ones), $OUT/bin/venus-compute (arm64) and its shader $OUT/bin/compute.spv.
+# into ordinary arm64 ones), $OUT/bin/venus-compute (arm64) with its shader $OUT/bin/compute.spv, and $OUT/bin/venus-hostptr.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MESA=26.3.1
@@ -43,6 +43,24 @@ X
     -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dvideo-codecs= -Dzstd=disabled -Dxmlconfig=disabled \
     -Dbuild-tests=false >/dev/null || { tail -40 mesa/build-$ARCH/meson-logs/meson-log.txt; exit 1; }
   ninja -C mesa/build-$ARCH install > ninja-$ARCH.log 2>&1 || { grep -E "error|FAILED|Undefined" ninja-$ARCH.log | head -30; exit 1; }
+  # Mesa's entry point tables name every Vulkan function weakly, and the ones this driver lacks (1802 of them) stay
+  # undefined: on macOS each is then looked up by name in every image of the process when the driver is loaded, and found
+  # in none (0.6 s of an AppKit application's start). Defined as 0 at link time, they are not looked up at all.
+  # Only the weak ones: a name that is not weak is a function the driver calls and no library gave it, and defined as 0
+  # it would load and crash at the call.
+  nm -arch $ARCH -u -m "$W/out-$ARCH/lib/libvulkan_virtio.dylib" | grep ' (dynamically looked up)$' > lookups-$ARCH.txt || true
+  if grep -v ' weak external ' lookups-$ARCH.txt > strong-$ARCH.txt; then
+    echo "$ARCH: the driver uses names that no library it is linked with defines:" >&2; cat strong-$ARCH.txt >&2; exit 1
+  fi
+  sed -n 's/.* weak external \(_[A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' lookups-$ARCH.txt > nulls-$ARCH.txt
+  if [ -s nulls-$ARCH.txt ]; then
+    awk '{ print "\t.private_extern " $1 "\n\t.globl " $1 "\n" $1 " = 0" }' nulls-$ARCH.txt > nulls-$ARCH.S
+    /usr/bin/clang -arch $ARCH -c nulls-$ARCH.S -o nulls-$ARCH.o
+    meson configure mesa/build-$ARCH -Dc_link_args="$W/nulls-$ARCH.o" -Dcpp_link_args="$W/nulls-$ARCH.o" >/dev/null
+    ninja -C mesa/build-$ARCH install >> ninja-$ARCH.log 2>&1 || { grep -E "error|FAILED|Undefined|duplicate" ninja-$ARCH.log | head -30; exit 1; }
+    left=$(nm -arch $ARCH -u -m "$W/out-$ARCH/lib/libvulkan_virtio.dylib" | grep -c 'dynamically looked up' || true)
+    [ "$left" = 0 ] || { echo "$ARCH: $left names are still looked up when the driver is loaded" >&2; exit 1; }
+  fi
 done
 mkdir -p "$OUT"/lib
 lipo -create $(for a in $ARCHS; do echo "$W/out-$a/lib/libvulkan_virtio.dylib"; done) -output "$OUT"/lib/libvulkan_virtio.dylib
@@ -50,6 +68,8 @@ lipo -info "$OUT"/lib/libvulkan_virtio.dylib
 mkdir -p "$OUT"/bin
 # the test talks to the driver directly (no loader in the hosted system): vk_icdGetInstanceProcAddr
 /usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
+# this process's memory as a buffer's and an image's (VK_EXT_external_memory_host)
+/usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/hostptr.c -o "$OUT"/bin/venus-hostptr
 # and its shader, which it takes as its argument (glslang: brew install glslang)
 if command -v glslangValidator >/dev/null; then glslangValidator -V "$HERE"/test/compute.comp -o "$OUT"/bin/compute.spv >/dev/null
 else echo "no glslangValidator: $OUT/bin/venus-compute needs compute.spv, made from $HERE/test/compute.comp (build-linux.sh makes one too)" >&2; fi
